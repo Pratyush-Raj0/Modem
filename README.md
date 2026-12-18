@@ -4,14 +4,15 @@ A multi-source Discord music bot designed for Replit.
 
 ## Features
 
-- Searches and streams YouTube using yt-dlp
-- Suggests matching YouTube tracks while entering a `/play` query
+- Searches Spotify first and suggests matching Spotify tracks while entering a `/play` query
+- Uses matching YouTube audio for Discord voice playback (Spotify does not expose audio streams to Discord bots); announcements label YouTube playback
+- Supports Spotify track, album, and playlist links, with YouTube search as a fallback when Spotify has no song match
 - Uses YouTube Music album artwork for track embeds when a matching song is found, with colors sampled from the cover
 - Adds interactive volume-down, mute, and volume-up buttons to track announcements (0–100%, 10% steps)
 - Adds a Loop button beneath volume controls to toggle repeating the current song
 - Formats playback command confirmations, queue listings, and playback errors as embeds
 - Queues up to 500 tracks per server
-- Sends timestamped, log-style queued and now-playing embeds to the configured playback channel
+- Sends timestamped, log-style queued and now-playing embeds in the channel where playback was requested
 - Supports pause, resume, skip, stop, and leave
 - Replies to users when mentioned, using Google's Gemini API
 - Offers text and Discord slash commands
@@ -23,24 +24,26 @@ A multi-source Discord music bot designed for Replit.
 2. Put your real Discord bot token in `.env` or Replit Secrets
 3. Fill in `CLIENT_ID` and `GUILD_ID`
 4. Create a Gemini API key at https://aistudio.google.com/apikey and set `GEMINI_API_KEY` in Replit Secrets or `.env`. Mention chat uses Gemini 3 Flash Preview through Google's native Gemini API; the free tier has usage limits. Set `GEMINI_MODEL` to choose another Gemini model or `GEMINI_SYSTEM_PROMPT` to customize the assistant.
-5. Install dependencies:
+5. Create a Spotify app at https://developer.spotify.com/dashboard and set `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in Replit Secrets or `.env`.
+6. Install dependencies:
 
    npm install
 
    Installing the yt-dlp binary requires Python 3.9+ to be available.
 
-6. Register slash commands:
+7. Register slash commands:
 
    npm run deploy
 
-7. Start the bot:
+8. Start the bot:
 
    npm start
 
 ## Commands
 
 Text commands use `-` as the prefix:
-- `-play <song name or YouTube link>`
+- `-play <song name, Spotify link, or YouTube link>` (searches Spotify first; matching YouTube audio is used for Discord voice)
+- `-spotifyplaylist <Spotify playlist URL>` (alias: `-spl`; adds matching playlist tracks to the queue)
 - `-ping`
 - `-invite`
 - `-server`
@@ -71,7 +74,7 @@ Text commands use `-` as the prefix:
 - `-leave`
 - `-help`
 
-Slash commands are available for music and help: `/play` offers YouTube search suggestions as you type, plus `/join`, `/pause`, `/resume`, `/skip`, `/queue`, `/stop`, `/leave`, and `/help`. Moderation commands are text-only.
+Slash commands are available for music and help: `/play` offers Spotify search suggestions as you type, `/spotifyplaylist` queues a Spotify playlist URL, plus `/join`, `/pause`, `/resume`, `/skip`, `/queue`, `/stop`, `/leave`, and `/help`. Moderation commands are text-only.
 
 Send `-<message>` (for example, `-what songs are in the queue?`) or mention the bot with a message to get an AI reply as regular Discord text. Existing commands such as `-play` and `-ping` continue to work normally; a lone `-` asks you to add a message. The assistant receives a maintained summary of implemented features and commands plus the current server's queue/playback status. It cannot run music commands itself; use the listed text or slash commands. Chat replies require the API settings above.
 
@@ -86,6 +89,6 @@ Successful moderation actions (including shorthand aliases), auto-purged message
 ## Notes
 
 - Do not commit your actual Discord token to Git.
-- YouTube is the only supported playback source.
+- Spotify provides search and metadata; because Spotify's API does not expose full-track audio to Discord bots, matching YouTube audio is used for voice playback and is clearly labeled in playback announcements.
 - Queue capacity is 500 tracks, including imported playlists.
-- Playback announcements are routed to the Discord channel configured in `index.js`; the bot needs permission to view and send messages there.
+- Playback works in any server where the bot is installed. Playback announcements appear in the text channel where `-play` or `/play` was used; the bot needs permission to view and send messages there.

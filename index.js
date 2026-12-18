@@ -1,5 +1,7 @@
 require('dotenv').config();
 
+const { spawn } = require('node:child_process');
+
 const {
   ActionRowBuilder,
   ButtonBuilder,
@@ -7,23 +9,32 @@ const {
   Client,
   GatewayIntentBits,
   Events,
-  EmbedBuilder
+  EmbedBuilder,
+  MessageFlags
 } = require('discord.js');
 const {
   joinVoiceChannel,
   createAudioPlayer,
   createAudioResource,
+  StreamType,
   AudioPlayerStatus,
   NoSubscriberBehavior
 } = require('@discordjs/voice');
 const youtubeDl = require('youtube-dl-exec');
+const ffmpegPath = require('ffmpeg-static');
 const YTMusic = require('ytmusic-api');
 const sharp = require('sharp');
 const { getChatReply } = require('./chatbot');
 const { handleModerationCommand } = require('./moderation');
 const { filterAntiMessage, handleAntiMessageCommand } = require('./antimessages');
 const { logModerationAction, MODERATION_LOG_CHANNEL_ID } = require('./moderation-logs');
-const { searchYouTubeSuggestions } = require('./youtube-suggestions');
+const {
+  getAlbumTracks,
+  getPlaylistTracks,
+  getTrack: getSpotifyTrack,
+  searchSuggestions: searchSpotifySuggestions,
+  searchTracks: searchSpotifyTracks
+} = require('./spotify');
 const { clearQueue, handleTrackIdle, skipCurrentTrack } = require('./queue-controls');
 
 const client = new Client({
@@ -38,8 +49,6 @@ const client = new Client({
 const queue = new Map();
 const PREFIX = '-';
 const MAX_QUEUE_SIZE = 500;
-const PLAYBACK_GUILD_ID = '1468510731187257387';
-const PLAYBACK_CHANNEL_ID = '1545374063139233905';
 const BOT_INVITE_URL = 'https://discord.com/oauth2/authorize?client_id=1555583442090070049&permissions=317209141366016&integration_type=0&scope=bot';
 const OWNER_SERVER_URL = 'https://discord.gg/f4gdNWwxWV';
 const DEFAULT_EMBED_COLOR = 0x5865f2;
@@ -56,7 +65,8 @@ function makeEmbed(title, description, color = DEFAULT_EMBED_COLOR) {
 
 function makeTrackEmbed(song, color) {
   const embed = new EmbedBuilder().setTitle(song.title).setColor(color);
-  if (song.artist) embed.setDescription(song.artist);
+  const details = [song.artist, song.audioSource && `Audio source: **${song.audioSource}**`].filter(Boolean);
+  if (details.length) embed.setDescription(details.join('\n'));
   if (song.thumbnail) embed.setThumbnail(song.thumbnail);
   return embed;
 }
@@ -64,7 +74,10 @@ function makeTrackEmbed(song, color) {
 function makePlaybackLogEmbed(song, color, event) {
   const embed = makeEmbed(
     event === 'queued' ? 'PLAYBACK LOG · QUEUED' : 'PLAYBACK LOG · NOW PLAYING',
-    song.artist ? `**${song.title}**\n${song.artist}` : `**${song.title}**`,
+    [
+      song.artist ? `**${song.title}**\n${song.artist}` : `**${song.title}**`,
+      song.audioSource && `Audio source: **${song.audioSource}**`
+    ].filter(Boolean).join('\n'),
     color
   ).setTimestamp();
   if (song.thumbnail) embed.setThumbnail(song.thumbnail);
@@ -92,6 +105,14 @@ function stopCurrentTrack(state) {
   state.skipCurrent = state.player.state.status !== AudioPlayerStatus.Idle;
   state.loopCurrent = false;
   state.player.stop();
+}
+
+function stopStreamProcesses(state) {
+  for (const child of [state.sourceProcess, state.transcoderProcess]) {
+    if (child && child.exitCode === null && !child.killed) child.kill();
+  }
+  state.sourceProcess = null;
+  state.transcoderProcess = null;
 }
 
 function loopControls(isLooping = false) {
@@ -234,15 +255,11 @@ async function getCoverColor(thumbnail) {
   return colorPromise;
 }
 
-async function getPlaybackChannel(guild) {
-  if (guild.id !== PLAYBACK_GUILD_ID) {
-    throw new Error('Playback announcements are configured for a different Discord server.');
+function getPlaybackChannel(guild, textChannel) {
+  if (!textChannel?.isTextBased() || textChannel.guildId !== guild.id || typeof textChannel.send !== 'function') {
+    throw new Error('Use a server text channel where the bot can send playback announcements.');
   }
-  const channel = await client.channels.fetch(PLAYBACK_CHANNEL_ID);
-  if (!channel || !channel.isTextBased() || channel.guildId !== PLAYBACK_GUILD_ID) {
-    throw new Error('The configured playback announcement channel is unavailable or is not a text channel.');
-  }
-  return channel;
+  return textChannel;
 }
 
 async function searchYouTube(query) {
@@ -259,13 +276,87 @@ async function searchYouTube(query) {
   return {
     ...track,
     url: video.webpage_url,
-    thumbnail: getThumbnail(video.thumbnail)
+    thumbnail: getThumbnail(video.thumbnail),
+    audioSource: 'YouTube'
   };
 }
 
-async function resolveSource(query) {
+function getSpotifyResource(query) {
+  const uriMatch = query.match(/^spotify:(track|album|playlist):([A-Za-z0-9]+)$/i);
+  if (uriMatch) return { type: uriMatch[1].toLowerCase(), id: uriMatch[2] };
+  if (!/^https?:\/\//i.test(query)) return null;
+
+  let url;
+  try {
+    url = new URL(query);
+  } catch {
+    return null;
+  }
+  if (!['open.spotify.com', 'www.open.spotify.com'].includes(url.hostname.toLowerCase())) return null;
+  const parts = url.pathname.split('/').filter(Boolean);
+  if (parts[0]?.startsWith('intl-')) parts.shift();
+  if (!['track', 'album', 'playlist'].includes(parts[0]) || !/^[A-Za-z0-9]+$/.test(parts[1] || '')) {
+    return null;
+  }
+  return { type: parts[0], id: parts[1] };
+}
+
+async function findYouTubeAudio(track) {
+  let match = await searchYouTube(`${track.title} ${track.artist}`.trim());
+  if (!match && track.artist) match = await searchYouTube(track.title);
+  if (!match) return null;
+  return {
+    ...track,
+    url: match.url,
+    thumbnail: getThumbnail(track.thumbnail) || match.thumbnail,
+    audioSource: 'YouTube (Spotify match)'
+  };
+}
+
+async function resolveSpotifyTracks(tracks, source, guildId) {
+  const available = MAX_QUEUE_SIZE - (queue.get(guildId)?.songs.length || 0);
+  const tracksToResolve = tracks.slice(0, Math.max(0, available));
+  if (!tracksToResolve.length) {
+    throw new Error(`The queue is full (maximum ${MAX_QUEUE_SIZE} tracks).`);
+  }
+  const results = [];
+  for (let index = 0; index < tracksToResolve.length; index += 4) {
+    const batch = await Promise.all(tracksToResolve.slice(index, index + 4).map(async (track) => {
+      try {
+        return await findYouTubeAudio(track);
+      } catch (error) {
+        console.warn(`Could not find YouTube audio for Spotify track "${track.title}":`, error.message);
+        return null;
+      }
+    }));
+    results.push(...batch.filter(Boolean));
+  }
+  if (!results.length) {
+    throw new Error('Spotify found the song, but no matching YouTube audio could be found for Discord playback.');
+  }
+  return { items: results, total: tracksToResolve.length, source };
+}
+
+async function resolveSource(query, guildId) {
   const trimmed = query.trim();
   if (!trimmed) throw new Error('Enter a song name or link.');
+
+  const spotifyResource = getSpotifyResource(trimmed);
+  if (spotifyResource) {
+    if (spotifyResource.type === 'track') {
+      const track = await getSpotifyTrack(spotifyResource.id);
+      if (!track) throw new Error('That Spotify track could not be found or is unavailable.');
+      return resolveSpotifyTracks([track], 'Spotify track', guildId);
+    }
+    if (spotifyResource.type === 'album') {
+      const tracks = await getAlbumTracks(spotifyResource.id);
+      if (!tracks.length) throw new Error('That Spotify album has no playable tracks.');
+      return resolveSpotifyTracks(tracks, 'Spotify album', guildId);
+    }
+    const tracks = await getPlaylistTracks(spotifyResource.id);
+    if (!tracks.length) throw new Error('That Spotify playlist has no accessible tracks.');
+    return resolveSpotifyTracks(tracks, 'Spotify playlist', guildId);
+  }
 
   if (/^https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//i.test(trimmed)) {
     const metadata = await youtubeDl(trimmed, {
@@ -281,7 +372,8 @@ async function resolveSource(query) {
           return {
             ...getTrackDetails(entry.track || entry.title, artist),
             url: entry.webpage_url || entry.url,
-            thumbnail: getThumbnail(entry.thumbnail)
+            thumbnail: getThumbnail(entry.thumbnail),
+            audioSource: 'YouTube'
           };
         }),
         total: entries.length,
@@ -293,18 +385,22 @@ async function resolveSource(query) {
       items: [{
         ...getTrackDetails(metadata.track || metadata.title, artist),
         url: metadata.webpage_url || trimmed,
-        thumbnail: getThumbnail(metadata.thumbnail)
+        thumbnail: getThumbnail(metadata.thumbnail),
+        audioSource: 'YouTube'
       }]
     };
   }
 
   if (/^https?:\/\//i.test(trimmed)) {
-    throw new Error('Use a YouTube link or a song name.');
+    throw new Error('Use a Spotify or YouTube link, or enter a song name.');
   }
 
-  const track = await searchYouTube(trimmed);
-  if (!track) throw new Error(`No matching YouTube video was found for "${trimmed}".`);
-  return { items: [track] };
+  const spotifyTracks = await searchSpotifyTracks(trimmed, 1);
+  if (spotifyTracks.length) return resolveSpotifyTracks(spotifyTracks, 'Spotify search', guildId);
+  const youtubeTrack = await searchYouTube(trimmed);
+  if (!youtubeTrack) throw new Error(`No Spotify or YouTube match was found for "${trimmed}".`);
+  youtubeTrack.audioSource = 'YouTube (no Spotify match)';
+  return { items: [youtubeTrack], source: 'YouTube fallback' };
 }
 
 function getGuildState(guildId) {
@@ -315,6 +411,7 @@ function getGuildState(guildId) {
     player.on(AudioPlayerStatus.Idle, async () => {
       const state = queue.get(guildId);
       if (!state) return;
+      stopStreamProcesses(state);
       await handleTrackIdle(state, guildId, playNext);
     });
     player.on('error', (error) => {
@@ -330,6 +427,8 @@ function getGuildState(guildId) {
       playing: false,
       failedSong: null,
       resource: null,
+      sourceProcess: null,
+      transcoderProcess: null,
       playGeneration: 0,
       loopCurrent: false,
       skipCurrent: false,
@@ -343,6 +442,7 @@ function getGuildState(guildId) {
 function reportPlaybackFailure(state, song, error) {
   if (state.songs[0] !== song || state.failedSong === song) return;
   state.failedSong = song;
+  stopStreamProcesses(state);
   console.error(`Playback failed for "${song.title}":`, error.message);
   state.textChannel?.send({
     embeds: [makeEmbed('Playback error', `Could not stream "${song.title}". Skipping to the next track.`)]
@@ -379,25 +479,69 @@ async function playNext(guildId) {
   try {
     await addYouTubeMusicArtwork(song);
     if (state.playGeneration !== generation || state.songs[0] !== song) return;
-    process = youtubeDl.exec(song.url, {
+    const source = youtubeDl.exec(song.url, {
       format: 'bestaudio/best',
       output: '-',
       quiet: true,
       noWarnings: true,
-      noPlaylist: true
+      noPlaylist: true,
+      noPart: true
+    });
+    state.sourceProcess = source;
+    source.stderr?.on('data', (data) => {
+      const message = data.toString().trim();
+      if (message) console.warn(`yt-dlp: ${message}`);
+    });
+
+    process = spawn(ffmpegPath, [
+      '-hide_banner',
+      '-loglevel', 'warning',
+      '-nostdin',
+      '-i', 'pipe:0',
+      '-vn',
+      '-f', 's16le',
+      '-ar', '48000',
+      '-ac', '2',
+      'pipe:1'
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+    state.transcoderProcess = process;
+    process.stdin.on('error', (error) => {
+      if (error.code !== 'EPIPE' && state.playGeneration === generation && state.songs[0] === song) {
+        reportPlaybackFailure(state, song, error);
+      }
+    });
+    source.stdout.pipe(process.stdin);
+    source.catch((error) => {
+      if (state.playGeneration === generation && state.songs[0] === song
+        && error.code !== 'EPIPE') {
+        stopStreamProcesses(state);
+        reportPlaybackFailure(state, song, error);
+      }
     });
     process.stderr.on('data', (data) => {
-      console.warn(`yt-dlp: ${data.toString().trim()}`);
+      const message = data.toString().trim();
+      if (message) console.warn(`ffmpeg: ${message}`);
     });
-    process.catch((error) => {
-      reportPlaybackFailure(state, song, error);
+    process.on('error', (error) => {
+      if (state.playGeneration === generation && state.songs[0] === song
+        && error.code !== 'EPIPE') {
+        reportPlaybackFailure(state, song, error);
+      }
+    });
+    process.on('close', (code) => {
+      if (code !== 0 && state.playGeneration === generation && state.songs[0] === song) {
+        reportPlaybackFailure(state, song, new Error(`FFmpeg exited with code ${code}.`));
+      }
     });
     state.connection?.subscribe(state.player);
-    state.resource = createAudioResource(process.stdout, { inlineVolume: true });
+    state.resource = createAudioResource(process.stdout, {
+      inputType: StreamType.Raw,
+      inlineVolume: true
+    });
     state.resource.volume.setVolume(state.volume / 100);
     state.player.play(state.resource);
   } catch (error) {
-    process?.kill();
+    stopStreamProcesses(state);
     if (state.playGeneration !== generation || state.songs[0] !== song) return;
     console.error(`Failed to play ${song.url}:`, error.message);
     state.songs.shift();
@@ -416,15 +560,16 @@ async function playNext(guildId) {
   }
 }
 
-async function enqueue(guild, voiceChannel, resolved) {
-  const textChannel = await getPlaybackChannel(guild);
-  const state = await ensureVoiceConnection(guild.id, voiceChannel, textChannel);
+async function enqueue(guild, voiceChannel, textChannel, resolved) {
+  const playbackChannel = getPlaybackChannel(guild, textChannel);
+  const state = await ensureVoiceConnection(guild.id, voiceChannel, playbackChannel);
   const available = Math.max(0, MAX_QUEUE_SIZE - state.songs.length);
   const songs = resolved.items.slice(0, available).map((item) => ({
     title: cleanTitle(item.title),
     artist: cleanTitle(item.artist || ''),
     url: item.url,
     thumbnail: getThumbnail(item.thumbnail),
+    audioSource: item.audioSource || 'YouTube',
     artworkSearched: false
   }));
   if (!songs.length) throw new Error(`The queue is full (maximum ${MAX_QUEUE_SIZE} tracks).`);
@@ -433,18 +578,26 @@ async function enqueue(guild, voiceChannel, resolved) {
   const color = await getCoverColor(songs[0].thumbnail);
   state.songs.push(...songs);
   if (!state.playing) await playNext(guild.id);
-  await textChannel.send({
+  await playbackChannel.send({
     embeds: [makePlaybackLogEmbed(songs[0], color, 'queued')],
     components: [volumeControls(), loopControls(state.loopCurrent)]
   });
   return { songs, color };
 }
 
-async function handlePlay(query, guild, member) {
+async function handlePlay(query, guild, member, textChannel) {
   const voiceChannel = member?.voice?.channel;
   if (!voiceChannel) throw new Error('Join a voice channel first.');
-  const resolved = await resolveSource(query);
-  return enqueue(guild, voiceChannel, resolved);
+  const resolved = await resolveSource(query, guild.id);
+  return enqueue(guild, voiceChannel, textChannel, resolved);
+}
+
+async function handleSpotifyPlaylist(query, guild, member, textChannel) {
+  const playlist = getSpotifyResource(query.trim());
+  if (playlist?.type !== 'playlist') {
+    throw new Error('Provide a Spotify playlist link, for example `-spotifyplaylist https://open.spotify.com/playlist/...`.');
+  }
+  return handlePlay(query, guild, member, textChannel);
 }
 
 function makePlayConfirmation(result) {
@@ -459,7 +612,7 @@ function helpEmbed() {
     .addFields(
       {
         name: 'Music',
-        value: '`-play <song or YouTube link>` — Search YouTube and add a song or playlist to the queue.\n`/play <query>` — Same playback command, with YouTube suggestions as you type.',
+        value: '`-play <song, Spotify link, or YouTube link>` — Search Spotify first, then play the matching audio in Discord. If Spotify has no match, YouTube is used as a fallback.\n`-spotifyplaylist <Spotify playlist link>` / `-spl <link>` — Add the playlist tracks to this server’s queue.\n`/play <query>` — Same command, with Spotify suggestions as you type; `/spotifyplaylist <link>` queues a Spotify playlist. Playback announcements identify when YouTube audio is used.',
         inline: false
       },
       {
@@ -484,7 +637,7 @@ function helpEmbed() {
       },
       {
         name: 'Slash commands & buttons',
-        value: 'Slash commands: `/play`, `/join`, `/pause`, `/resume`, `/skip`, `/queue`, `/stop`, `/leave`, `/help`.\nTrack buttons: **Volume − / Mute / Volume +** adjust volume; **Loop** repeats the current song until toggled off. Skipping or removing the current song disables looping.',
+        value: 'Slash commands: `/play`, `/spotifyplaylist`, `/join`, `/pause`, `/resume`, `/skip`, `/queue`, `/stop`, `/leave`, `/help`.\nTrack buttons: **Volume − / Mute / Volume +** adjust volume; **Loop** repeats the current song until toggled off. Skipping or removing the current song disables looping.',
         inline: false
       }
     )
@@ -494,10 +647,10 @@ function helpEmbed() {
 function getBotContext(guildId) {
   const state = queue.get(guildId);
   const commands = [
-    'Text commands: -play <song name, YouTube video URL, or playlist URL>; -join; -pause; -resume; -skip; -queue; -remove <queue number or song title>; -clear; -stop; -leave; -help; -ping; -invite; -server.',
-    '-play searches YouTube and queues tracks or playlist entries. -remove removes a matching queued song; use a queue number if a title is ambiguous. Removing the playing song advances playback. -queue shows queued tracks. -clear immediately removes every queued track and stops the current one while staying connected to voice. -stop clears the queue, stops playback, and disconnects; -leave disconnects from voice. -skip removes the current song and starts the next queued song. Finished songs are removed automatically. -pause and -resume control the current track. -join connects to the caller’s voice channel.',
+    'Text commands: -play <song name, Spotify track/album/playlist link, or YouTube URL>; -spotifyplaylist/-spl <Spotify playlist URL>; -join; -pause; -resume; -skip; -queue; -remove <queue number or song title>; -clear; -stop; -leave; -help; -ping; -invite; -server.',
+    '-play searches Spotify first, then finds matching YouTube audio for Discord voice; if Spotify returns no song match, it falls back to YouTube search. -spotifyplaylist (alias -spl) queues tracks from a Spotify playlist link (up to 500 tracks); /spotifyplaylist does the same. Playback announcements identify YouTube audio. Spotify and YouTube track/playlist links are supported. -remove removes a matching queued song; use a queue number if a title is ambiguous. Removing the playing song advances playback. -queue shows queued tracks. -clear immediately removes every queued track and stops the current one while staying connected to voice. -stop clears the queue, stops playback, and disconnects; -leave disconnects from voice. -skip removes the current song and starts the next queued song. Finished songs are removed automatically. -pause and -resume control the current track. -join connects to the caller’s voice channel.',
     '-ping reports message and gateway latency. -invite shares the Musictrix bot invite link. -server shares the bot owner’s server invite. -help displays the command guide.',
-    'Slash commands: /play <query>, /join, /pause, /resume, /skip, /queue, /stop, /leave, /help. Slash commands do not include moderation or -remove.',
+    'Slash commands: /play <query>, /spotifyplaylist <playlist>, /join, /pause, /resume, /skip, /queue, /stop, /leave, /help. Slash commands do not include moderation or -remove.',
     'Moderation commands (and equivalent aliases): -kick/-ki <member> [reason], -ban/-ba <member> [reason], -unban/-ub <user ID> [reason], -timeout/-to <member> <duration> [reason], -untimeout/-uto <member> [reason], -purge/-pu <1-100>.',
     'Kick requires Kick Members; ban and unban require Ban Members; timeout and untimeout require Moderate Members; purge requires Manage Messages. For kick, ban, timeout, and untimeout, moderators cannot act on themselves or members at/elevated above their role; the bot must have the needed permission and role hierarchy. Unban takes a Discord user ID. Timeout duration units are s, m, h, d, or w, with a maximum of 28 days. Purge deletes 1 to 100 recent messages.',
     'Auto-purge commands: -antimessage/-am add <word or phrase>, -antimessage/-am remove <word or phrase>, -antimessage/-am list. Manage Messages is required to manage the list. Each server has up to 100 persisted terms; matching is case-insensitive, whole-word for words, and exact-phrase for phrases. Matching messages are automatically deleted if the bot has Manage Messages.',
@@ -507,9 +660,9 @@ function getBotContext(guildId) {
   ];
   const details = [
     'Musictrix is a Discord music bot and chat assistant. Users can chat by mentioning the bot or sending -<message>; chatbot replies are regular text. The bot can explain commands but cannot execute commands on a user’s behalf.',
-    'Music search and audio playback use YouTube through yt-dlp and Discord voice. Matching YouTube Music song metadata supplies album-cover artwork when available. Spotify and Apple Music integrations are not present.',
+    'Spotify provides search results and track metadata. Spotify does not provide audio for Discord voice; actual playback uses matching YouTube audio through yt-dlp, and each playback embed labels that source. Direct YouTube links are also supported.',
     `The per-server queue holds at most ${MAX_QUEUE_SIZE} tracks. Playback failures are announced and the bot skips to the next track.`,
-    `Music playback is restricted to Discord server ${PLAYBACK_GUILD_ID}. Queue and now-playing announcements go to channel ${PLAYBACK_CHANNEL_ID}.`,
+    'Music playback and queue announcements work in any server where the bot is installed; playback announcements appear in the text channel where -play or /play was used.',
     ...commands
   ];
 
@@ -660,13 +813,23 @@ client.on(Events.MessageCreate, async (message) => {
     await message.reply({ embeds: [helpEmbed()] });
   } else if (command === 'play') {
     try {
-      const result = await handlePlay(args.join(' '), message.guild, message.member);
+      const result = await handlePlay(args.join(' '), message.guild, message.member, message.channel);
       await message.reply({
         embeds: [makePlayConfirmation(result)],
         components: [volumeControls(), loopControls(getGuildState(guildId).loopCurrent)]
       });
     } catch (error) {
       await replyError(message.channel, error, 'Play command failed');
+    }
+  } else if (command === 'spotifyplaylist' || command === 'spl') {
+    try {
+      const result = await handleSpotifyPlaylist(args.join(' '), message.guild, message.member, message.channel);
+      await message.reply({
+        embeds: [makePlayConfirmation(result)],
+        components: [volumeControls(), loopControls(getGuildState(guildId).loopCurrent)]
+      });
+    } catch (error) {
+      await replyError(message.channel, error, 'Spotify playlist command failed');
     }
   } else if (command === 'join') {
     const voiceChannel = message.member?.voice?.channel;
@@ -769,7 +932,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     let timeoutId;
     try {
       const suggestions = await Promise.race([
-        searchYouTubeSuggestions(interaction.options.getFocused()),
+        searchSpotifySuggestions(interaction.options.getFocused()),
         new Promise((resolve) => {
           timeoutId = setTimeout(() => resolve([]), AUTOCOMPLETE_RESPONSE_BUDGET_MS);
         })
@@ -793,7 +956,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (!state?.playing || !state.songs.length) {
         await interaction.reply({
           embeds: [makeEmbed('No active song', 'Start a song before toggling loop.', WARNING_EMBED_COLOR)],
-          ephemeral: true
+          flags: MessageFlags.Ephemeral
         });
         return;
       }
@@ -810,7 +973,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             : `**${state.songs[0].title}** will advance to the next queued song when it ends.`,
           SUCCESS_EMBED_COLOR
         )],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
       return;
     }
@@ -819,7 +982,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (!state?.playing || !state.resource?.volume) {
       await interaction.reply({
         embeds: [makeEmbed('No active song', 'Start a song before adjusting its volume.', WARNING_EMBED_COLOR)],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
       return;
     }
@@ -842,7 +1005,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         state.volume === 0 ? 'Playback muted' : 'Volume updated',
         state.volume === 0 ? 'Click **Mute** again to restore the previous volume.' : `Playback volume: **${state.volume}%**.`
       )],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
     return;
   }
@@ -850,14 +1013,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
 
   if (commandName === 'help') {
-    await interaction.reply({ embeds: [helpEmbed()], ephemeral: true });
+    await interaction.reply({ embeds: [helpEmbed()], flags: MessageFlags.Ephemeral });
   } else if (commandName === 'play') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
       const result = await handlePlay(
         interaction.options.getString('query'),
         interaction.guild,
-        interaction.member
+        interaction.member,
+        interaction.channel
       );
       await interaction.editReply({
         embeds: [makePlayConfirmation(result)],
@@ -869,18 +1033,37 @@ client.on(Events.InteractionCreate, async (interaction) => {
         embeds: [makeEmbed('Playback error', error.message, WARNING_EMBED_COLOR)]
       });
     }
+  } else if (commandName === 'spotifyplaylist') {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    try {
+      const result = await handleSpotifyPlaylist(
+        interaction.options.getString('playlist'),
+        interaction.guild,
+        interaction.member,
+        interaction.channel
+      );
+      await interaction.editReply({
+        embeds: [makePlayConfirmation(result)],
+        components: [volumeControls(), loopControls(getGuildState(guildId).loopCurrent)]
+      });
+    } catch (error) {
+      console.error('Spotify playlist command failed:', error.message);
+      await interaction.editReply({
+        embeds: [makeEmbed('Spotify playlist error', error.message, WARNING_EMBED_COLOR)]
+      });
+    }
   } else if (commandName === 'join') {
     const voiceChannel = interaction.member?.voice?.channel;
     if (!voiceChannel) {
       return interaction.reply({
         embeds: [makeEmbed('Join a voice channel first', 'Then use `/join` again.', WARNING_EMBED_COLOR)],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
     await ensureVoiceConnection(guildId, voiceChannel, interaction.channel);
     await interaction.reply({
       embeds: [makeEmbed('Connected', `Joined **${voiceChannel.name}**.`, SUCCESS_EMBED_COLOR)],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   } else if (commandName === 'pause' || commandName === 'resume') {
     const player = getGuildState(guildId).player;
@@ -892,27 +1075,27 @@ client.on(Events.InteractionCreate, async (interaction) => {
         commandName === 'pause' ? 'The current track is paused.' : 'The current track is playing again.',
         SUCCESS_EMBED_COLOR
       )],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   } else if (commandName === 'skip') {
     const state = getGuildState(guildId);
     if (!state.songs.length) {
       return interaction.reply({
         embeds: [makeEmbed('Queue is empty', 'There is no track to skip.', WARNING_EMBED_COLOR)],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
     await skipCurrentTrack(state, guildId, playNext);
     await interaction.reply({
       embeds: [makeEmbed('Track skipped', 'Moving to the next track.', SUCCESS_EMBED_COLOR)],
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   } else if (commandName === 'queue') {
     const state = getGuildState(guildId);
     if (!state.songs.length) {
       return interaction.reply({
         embeds: [makeEmbed('Queue is empty', 'Add a track with `/play`.', WARNING_EMBED_COLOR)],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
     await interaction.reply({ embeds: [queueEmbed(state.songs, state.playing)] });
