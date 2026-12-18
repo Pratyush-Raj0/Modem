@@ -43,7 +43,7 @@ A multi-source Discord music bot designed for Replit.
 
 Text commands use `-` as the prefix:
 - `-play <song name, Spotify link, or YouTube link>` (searches Spotify first; matching YouTube audio is used for Discord voice)
-- `-spotifyplaylist <Spotify playlist URL>` (alias: `-spl`; choose shuffle or original order before queueing)
+- `-spotifyplaylist <Spotify playlist URL>` (alias: `-spl`; choose shuffle or original order, then starts with 10 songs and fills the queue in the background)
 - `-ping`
 - `-invite`
 - `-server`
@@ -74,7 +74,7 @@ Text commands use `-` as the prefix:
 - `-leave`
 - `-help`
 
-Slash commands are available for music and help: `/play` offers Spotify search suggestions as you type, `/spotifyplaylist` offers shuffle or original playlist order before queueing, plus `/join`, `/pause`, `/resume`, `/skip`, `/queue`, `/stop`, `/leave`, and `/help`. Moderation commands are text-only.
+Slash commands are available for music and help: `/play` offers Spotify search suggestions as you type, `/spotifyplaylist` offers shuffle or original playlist order, starts with 10 matched songs, then fills the queue in the background, plus `/join`, `/pause`, `/resume`, `/skip`, `/queue`, `/stop`, `/leave`, and `/help`. Moderation commands are text-only.
 
 Send `-<message>` (for example, `-what songs are in the queue?`) or mention the bot with a message to get an AI reply as regular Discord text. Existing commands such as `-play` and `-ping` continue to work normally; a lone `-` asks you to add a message. The assistant receives a maintained summary of implemented features and commands plus the current server's queue/playback status. It cannot run music commands itself; use the listed text or slash commands. Chat replies require the API settings above.
 

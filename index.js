@@ -52,6 +52,7 @@ const queue = new Map();
 const pendingPlaylists = new Map();
 const PREFIX = '-';
 const MAX_QUEUE_SIZE = 500;
+const PLAYLIST_BATCH_SIZE = 10;
 const PLAYLIST_CHOICE_TTL_MS = 2 * 60 * 1000;
 const MAX_PENDING_PLAYLIST_CHOICES = 100;
 const BOT_INVITE_URL = 'https://discord.com/oauth2/authorize?client_id=1555583442090070049&permissions=317209141366016&integration_type=0&scope=bot';
@@ -107,6 +108,7 @@ function volumeControls() {
 }
 
 function stopCurrentTrack(state) {
+  state.playlistJobId = null;
   state.skipCurrent = state.player.state.status !== AudioPlayerStatus.Idle;
   state.loopCurrent = false;
   state.player.stop();
@@ -349,10 +351,10 @@ async function findYouTubeAudio(track) {
   };
 }
 
-async function resolveSpotifyTracks(tracks, source, guildId) {
+async function resolveSpotifyTracks(tracks, source, guildId, allowNoMatches = false) {
   const available = MAX_QUEUE_SIZE - (queue.get(guildId)?.songs.length || 0);
   const tracksToResolve = tracks.slice(0, Math.max(0, available));
-  if (!tracksToResolve.length) {
+  if (!tracksToResolve.length && !allowNoMatches) {
     throw new Error(`The queue is full (maximum ${MAX_QUEUE_SIZE} tracks).`);
   }
   const results = [];
@@ -367,7 +369,7 @@ async function resolveSpotifyTracks(tracks, source, guildId) {
     }));
     results.push(...batch.filter(Boolean));
   }
-  if (!results.length) {
+  if (!results.length && !allowNoMatches) {
     throw new Error('Spotify found the song, but no matching YouTube audio could be found for Discord playback.');
   }
   return { items: results, total: tracksToResolve.length, source };
@@ -463,6 +465,7 @@ function getGuildState(guildId) {
       playing: false,
       failedSong: null,
       resource: null,
+      playlistJobId: null,
       sourceProcess: null,
       transcoderProcess: null,
       playGeneration: 0,
@@ -600,14 +603,7 @@ async function enqueue(guild, voiceChannel, textChannel, resolved) {
   const playbackChannel = getPlaybackChannel(guild, textChannel);
   const state = await ensureVoiceConnection(guild.id, voiceChannel, playbackChannel);
   const available = Math.max(0, MAX_QUEUE_SIZE - state.songs.length);
-  const songs = resolved.items.slice(0, available).map((item) => ({
-    title: cleanTitle(item.title),
-    artist: cleanTitle(item.artist || ''),
-    url: item.url,
-    thumbnail: getThumbnail(item.thumbnail),
-    audioSource: item.audioSource || 'YouTube',
-    artworkSearched: false
-  }));
+  const songs = makeQueuedSongs(resolved.items.slice(0, available));
   if (!songs.length) throw new Error(`The queue is full (maximum ${MAX_QUEUE_SIZE} tracks).`);
 
   await addYouTubeMusicArtwork(songs[0]);
@@ -619,6 +615,95 @@ async function enqueue(guild, voiceChannel, textChannel, resolved) {
     components: [volumeControls(), loopControls(state.loopCurrent)]
   });
   return { songs, color };
+}
+
+function makeQueuedSongs(items) {
+  return items.map((item) => ({
+    title: cleanTitle(item.title),
+    artist: cleanTitle(item.artist || ''),
+    url: item.url,
+    thumbnail: getThumbnail(item.thumbnail),
+    audioSource: item.audioSource || 'YouTube',
+    artworkSearched: false
+  }));
+}
+
+async function appendPlaylistBatch(guild, textChannel, items, jobId) {
+  const state = queue.get(guild.id);
+  if (!state || state.playlistJobId !== jobId) return 0;
+  const available = Math.max(0, MAX_QUEUE_SIZE - state.songs.length);
+  if (!available) return 0;
+
+  const resolved = await resolveSpotifyTracks(
+    items.slice(0, available),
+    'Spotify playlist',
+    guild.id,
+    true
+  );
+  if (state.playlistJobId !== jobId) return 0;
+  const songs = makeQueuedSongs(resolved.items)
+    .slice(0, Math.max(0, MAX_QUEUE_SIZE - state.songs.length));
+  if (!songs.length) return 0;
+
+  if (!state.playing && !state.songs.length) await addYouTubeMusicArtwork(songs[0]);
+  const color = await getCoverColor(songs[0].thumbnail);
+  if (state.playlistJobId !== jobId) return 0;
+  state.songs.push(...songs);
+  if (!state.playing) await playNext(guild.id);
+
+  return songs.length;
+}
+
+async function continueSpotifyPlaylist(guild, textChannel, tracks, jobId) {
+  let added = 0;
+  let skipped = 0;
+  try {
+    for (let offset = 0; offset < tracks.length; offset += PLAYLIST_BATCH_SIZE) {
+      const state = queue.get(guild.id);
+      if (!state || state.playlistJobId !== jobId) return;
+      const available = MAX_QUEUE_SIZE - state.songs.length;
+      if (available <= 0) break;
+
+      const batch = tracks.slice(offset, offset + Math.min(PLAYLIST_BATCH_SIZE, available));
+      const count = await appendPlaylistBatch(guild, textChannel, batch, jobId);
+      added += count;
+      skipped += batch.length - count;
+      if (batch.length < Math.min(PLAYLIST_BATCH_SIZE, available)) break;
+    }
+
+    const state = queue.get(guild.id);
+    if (state?.playlistJobId === jobId && textChannel) {
+      const reachedLimit = state.songs.length >= MAX_QUEUE_SIZE;
+      try {
+        await textChannel.send({
+          embeds: [makeEmbed(
+            reachedLimit ? 'Spotify playlist queue limit reached' : 'Spotify playlist loaded',
+            `Added **${added}** more track${added === 1 ? '' : 's'}${skipped ? `; **${skipped}** could not be matched or queued` : ''}.${reachedLimit ? ` The queue holds a maximum of **${MAX_QUEUE_SIZE}** tracks.` : ''}`
+          )]
+        });
+      } catch (error) {
+        console.error('Could not send playlist completion announcement:', error.message);
+      }
+    }
+  } catch (error) {
+    console.error('Spotify playlist background loading failed:', error.message);
+    if (textChannel) {
+      try {
+        await textChannel.send({
+          embeds: [makeEmbed(
+            'Spotify playlist loading paused',
+            `Added **${added}** more track${added === 1 ? '' : 's'} before loading stopped: ${error.message}`,
+            WARNING_EMBED_COLOR
+          )]
+        });
+      } catch (sendError) {
+        console.error('Could not send playlist loading error:', sendError.message);
+      }
+    }
+  } finally {
+    const state = queue.get(guild.id);
+    if (state?.playlistJobId === jobId) state.playlistJobId = null;
+  }
 }
 
 async function handlePlay(query, guild, member, textChannel) {
@@ -635,7 +720,9 @@ async function handleSpotifyPlaylist(query, guild, member, textChannel) {
   }
   const voiceChannel = member?.voice?.channel;
   if (!voiceChannel) throw new Error('Join a voice channel first.');
-  const resolved = await resolveSource(query, guild.id);
+  const tracks = await getPlaylistTracks(playlist.id);
+  if (!tracks.length) throw new Error('That Spotify playlist has no accessible tracks.');
+  const resolved = { items: tracks, total: tracks.length, source: 'Spotify playlist' };
   const token = createPendingPlaylistChoice(member.user.id, voiceChannel.id, resolved);
   return { token, resolved };
 }
@@ -643,7 +730,7 @@ async function handleSpotifyPlaylist(query, guild, member, textChannel) {
 function makePlaylistChoiceEmbed(resolved) {
   return makeEmbed(
     'Spotify playlist ready',
-    `Found **${resolved.items.length}** playable track${resolved.items.length === 1 ? '' : 's'}. Choose whether to shuffle them or keep the playlist order. YouTube audio is used for Discord playback.`
+    `Found **${resolved.items.length}** Spotify track${resolved.items.length === 1 ? '' : 's'}. Choose shuffle or original order. The bot starts with up to **${PLAYLIST_BATCH_SIZE}** tracks and loads the rest while they play. YouTube audio is used for Discord playback.`
   );
 }
 
@@ -680,15 +767,40 @@ async function handleSpotifyPlaylistChoice(interaction) {
   pendingPlaylists.delete(token);
   await interaction.deferUpdate();
   try {
+    await interaction.editReply({
+      embeds: [makeEmbed(
+        'Preparing Spotify playlist',
+        `Finding audio for the first ${Math.min(PLAYLIST_BATCH_SIZE, pending.resolved.items.length)} tracks. The rest will load while they play.`
+      )],
+      components: []
+    });
     const resolved = mode === 'shuffle'
       ? { ...pending.resolved, items: shufflePlaylistTracks(pending.resolved.items) }
       : pending.resolved;
-    const result = await enqueue(interaction.guild, voiceChannel, interaction.channel, resolved);
+    const initialBatch = resolved.items.slice(0, PLAYLIST_BATCH_SIZE);
+    const firstBatch = await resolveSpotifyTracks(
+      initialBatch,
+      'Spotify playlist',
+      interaction.guild.id
+    );
+    const state = getGuildState(interaction.guild.id);
+    state.playlistJobId = token;
+    const result = await enqueue(interaction.guild, voiceChannel, interaction.channel, firstBatch);
     await interaction.editReply({
-      embeds: [makePlayConfirmation(result)],
+      embeds: [makePlayConfirmation(result).setFooter({
+        text: `Queued the first ${result.songs.length} tracks. Loading the rest in the background.`
+      })],
       components: [volumeControls(), loopControls(getGuildState(interaction.guild.id).loopCurrent)]
     });
+    void continueSpotifyPlaylist(
+      interaction.guild,
+      interaction.channel,
+      resolved.items.slice(initialBatch.length),
+      token
+    );
   } catch (error) {
+    const state = queue.get(interaction.guild.id);
+    if (state?.playlistJobId === token) state.playlistJobId = null;
     console.error('Spotify playlist selection failed:', error.message);
     await interaction.editReply({
       embeds: [makeEmbed('Spotify playlist error', error.message, WARNING_EMBED_COLOR)],
@@ -710,7 +822,7 @@ function helpEmbed() {
     .addFields(
       {
         name: 'Music',
-        value: '`-play <song, Spotify link, or YouTube link>` — Search Spotify first, then play the matching audio in Discord. If Spotify has no match, YouTube is used as a fallback.\n`-spotifyplaylist <Spotify playlist link>` / `-spl <link>` — Choose **Shuffle playlist** or **Play in order** before adding tracks to this server’s queue.\n`/play <query>` — Same command, with Spotify suggestions as you type; `/spotifyplaylist <link>` also shows the two playlist-order buttons. Playback announcements identify when YouTube audio is used.',
+        value: '`-play <song, Spotify link, or YouTube link>` — Search Spotify first, then play the matching audio in Discord. If Spotify has no match, YouTube is used as a fallback.\n`-spotifyplaylist <Spotify playlist link>` / `-spl <link>` — Choose **Shuffle playlist** or **Play in order**. It starts with 10 matched tracks, then loads more while they play.\n`/play <query>` — Same command, with Spotify suggestions as you type; `/spotifyplaylist <link>` also shows the two playlist-order buttons. Playback announcements identify when YouTube audio is used.',
         inline: false
       },
       {
@@ -746,7 +858,7 @@ function getBotContext(guildId) {
   const state = queue.get(guildId);
   const commands = [
     'Text commands: -play <song name, Spotify track/album/playlist link, or YouTube URL>; -spotifyplaylist/-spl <Spotify playlist URL>; -join; -pause; -resume; -skip; -queue; -remove <queue number or song title>; -clear; -stop; -leave; -help; -ping; -invite; -server.',
-    '-play searches Spotify first, then finds matching YouTube audio for Discord voice; if Spotify returns no song match, it falls back to YouTube search. -spotifyplaylist (alias -spl) and /spotifyplaylist show Shuffle playlist and Play in order buttons before adding up to 500 tracks. Playback announcements identify YouTube audio. Spotify and YouTube track/playlist links are supported. -remove removes a matching queued song; use a queue number if a title is ambiguous. Removing the playing song advances playback. -queue shows queued tracks. -clear immediately removes every queued track and stops the current one while staying connected to voice. -stop clears the queue, stops playback, and disconnects; -leave disconnects from voice. -skip removes the current song and starts the next queued song. Finished songs are removed automatically. -pause and -resume control the current track. -join connects to the caller’s voice channel.',
+    '-play searches Spotify first, then finds matching YouTube audio for Discord voice; if Spotify returns no song match, it falls back to YouTube search. -spotifyplaylist (alias -spl) and /spotifyplaylist show Shuffle playlist and Play in order buttons; the first 10 matched tracks start first and the rest load into the queue in batches while they play. The loader stops when the queue is cleared or playback is stopped. Playback announcements identify YouTube audio. Spotify and YouTube track/playlist links are supported. -remove removes a matching queued song; use a queue number if a title is ambiguous. Removing the playing song advances playback. -queue shows queued tracks. -clear immediately removes every queued track and stops the current one while staying connected to voice. -stop clears the queue, stops playback, and disconnects; -leave disconnects from voice. -skip removes the current song and starts the next queued song. Finished songs are removed automatically. -pause and -resume control the current track. -join connects to the caller’s voice channel.',
     '-ping reports message and gateway latency. -invite shares the Musictrix bot invite link. -server shares the bot owner’s server invite. -help displays the command guide.',
     'Slash commands: /play <query>, /spotifyplaylist <playlist>, /join, /pause, /resume, /skip, /queue, /stop, /leave, /help. Slash commands do not include moderation or -remove.',
     'Moderation commands (and equivalent aliases): -kick/-ki <member> [reason], -ban/-ba <member> [reason], -unban/-ub <user ID> [reason], -timeout/-to <member> <duration> [reason], -untimeout/-uto <member> [reason], -purge/-pu <1-100>.',
