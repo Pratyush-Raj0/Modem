@@ -43,6 +43,7 @@ function clearQueue(state) {
   const clearedCount = state.songs.length;
   state.playGeneration += 1;
   state.songs = [];
+  state.playlistJobId = null;
   state.loopCurrent = false;
   state.skipCurrent = false;
   state.player.stop();

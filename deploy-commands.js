@@ -5,9 +5,16 @@ const { REST, Routes, SlashCommandBuilder } = require('discord.js');
 const commands = [
   new SlashCommandBuilder()
     .setName('play')
-    .setDescription('Play a YouTube track or playlist')
+    .setDescription('Search Spotify and play the matching song')
     .addStringOption((option) =>
       option.setName('query').setDescription('Song name or source link').setRequired(true).setAutocomplete(true)
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('spotifyplaylist')
+    .setDescription('Add a Spotify playlist to the queue')
+    .addStringOption((option) =>
+      option.setName('playlist').setDescription('Spotify playlist URL').setRequired(true)
     )
     .toJSON(),
   new SlashCommandBuilder().setName('join').setDescription('Join your voice channel').toJSON(),
