@@ -25,6 +25,7 @@ const ffmpegPath = require('ffmpeg-static');
 const YTMusic = require('ytmusic-api');
 const sharp = require('sharp');
 const { getChatReply } = require('./chatbot');
+const { randomUUID } = require('node:crypto');
 const { handleModerationCommand } = require('./moderation');
 const { filterAntiMessage, handleAntiMessageCommand } = require('./antimessages');
 const { logModerationAction, MODERATION_LOG_CHANNEL_ID } = require('./moderation-logs');
@@ -36,6 +37,7 @@ const {
   searchTracks: searchSpotifyTracks
 } = require('./spotify');
 const { clearQueue, handleTrackIdle, skipCurrentTrack } = require('./queue-controls');
+const { shufflePlaylistTracks } = require('./playlist-shuffle');
 
 const client = new Client({
   intents: [
@@ -47,8 +49,11 @@ const client = new Client({
 });
 
 const queue = new Map();
+const pendingPlaylists = new Map();
 const PREFIX = '-';
 const MAX_QUEUE_SIZE = 500;
+const PLAYLIST_CHOICE_TTL_MS = 2 * 60 * 1000;
+const MAX_PENDING_PLAYLIST_CHOICES = 100;
 const BOT_INVITE_URL = 'https://discord.com/oauth2/authorize?client_id=1555583442090070049&permissions=317209141366016&integration_type=0&scope=bot';
 const OWNER_SERVER_URL = 'https://discord.gg/f4gdNWwxWV';
 const DEFAULT_EMBED_COLOR = 0x5865f2;
@@ -122,6 +127,37 @@ function loopControls(isLooping = false) {
       .setLabel(isLooping ? '🔁 Loop: On' : '🔁 Loop: Off')
       .setStyle(isLooping ? ButtonStyle.Success : ButtonStyle.Secondary)
   );
+}
+
+function playlistChoiceControls(token) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`spotify-playlist:${token}:shuffle`)
+      .setLabel('Shuffle playlist')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(`spotify-playlist:${token}:ordered`)
+      .setLabel('Play in order')
+      .setStyle(ButtonStyle.Secondary)
+  );
+}
+
+function createPendingPlaylistChoice(userId, voiceChannelId, resolved) {
+  const now = Date.now();
+  for (const [id, pending] of pendingPlaylists) {
+    if (pending.expiresAt <= now) pendingPlaylists.delete(id);
+  }
+  while (pendingPlaylists.size >= MAX_PENDING_PLAYLIST_CHOICES) {
+    pendingPlaylists.delete(pendingPlaylists.keys().next().value);
+  }
+  const token = randomUUID();
+  pendingPlaylists.set(token, {
+    userId,
+    voiceChannelId,
+    resolved,
+    expiresAt: now + PLAYLIST_CHOICE_TTL_MS
+  });
+  return token;
 }
 
 function cleanTitle(value) {
@@ -597,7 +633,69 @@ async function handleSpotifyPlaylist(query, guild, member, textChannel) {
   if (playlist?.type !== 'playlist') {
     throw new Error('Provide a Spotify playlist link, for example `-spotifyplaylist https://open.spotify.com/playlist/...`.');
   }
-  return handlePlay(query, guild, member, textChannel);
+  const voiceChannel = member?.voice?.channel;
+  if (!voiceChannel) throw new Error('Join a voice channel first.');
+  const resolved = await resolveSource(query, guild.id);
+  const token = createPendingPlaylistChoice(member.user.id, voiceChannel.id, resolved);
+  return { token, resolved };
+}
+
+function makePlaylistChoiceEmbed(resolved) {
+  return makeEmbed(
+    'Spotify playlist ready',
+    `Found **${resolved.items.length}** playable track${resolved.items.length === 1 ? '' : 's'}. Choose whether to shuffle them or keep the playlist order. YouTube audio is used for Discord playback.`
+  );
+}
+
+async function handleSpotifyPlaylistChoice(interaction) {
+  const match = interaction.customId.match(/^spotify-playlist:([0-9a-f-]+):(shuffle|ordered)$/i);
+  if (!match) return false;
+  const [, token, mode] = match;
+  const pending = pendingPlaylists.get(token);
+  if (!pending || pending.expiresAt <= Date.now()) {
+    pendingPlaylists.delete(token);
+    await interaction.reply({
+      embeds: [makeEmbed('Playlist choice expired', 'Run the Spotify playlist command again to queue it.', WARNING_EMBED_COLOR)],
+      flags: MessageFlags.Ephemeral
+    });
+    return true;
+  }
+  if (pending.userId !== interaction.user.id) {
+    await interaction.reply({
+      embeds: [makeEmbed('This playlist choice belongs to another user.', 'Run the Spotify playlist command to create your own playlist choice.', WARNING_EMBED_COLOR)],
+      flags: MessageFlags.Ephemeral
+    });
+    return true;
+  }
+
+  const voiceChannel = interaction.member?.voice?.channel;
+  if (!voiceChannel || voiceChannel.id !== pending.voiceChannelId) {
+    await interaction.reply({
+      embeds: [makeEmbed('Join your original voice channel', 'Join the voice channel you were in when you requested this playlist, then choose again.', WARNING_EMBED_COLOR)],
+      flags: MessageFlags.Ephemeral
+    });
+    return true;
+  }
+
+  pendingPlaylists.delete(token);
+  await interaction.deferUpdate();
+  try {
+    const resolved = mode === 'shuffle'
+      ? { ...pending.resolved, items: shufflePlaylistTracks(pending.resolved.items) }
+      : pending.resolved;
+    const result = await enqueue(interaction.guild, voiceChannel, interaction.channel, resolved);
+    await interaction.editReply({
+      embeds: [makePlayConfirmation(result)],
+      components: [volumeControls(), loopControls(getGuildState(interaction.guild.id).loopCurrent)]
+    });
+  } catch (error) {
+    console.error('Spotify playlist selection failed:', error.message);
+    await interaction.editReply({
+      embeds: [makeEmbed('Spotify playlist error', error.message, WARNING_EMBED_COLOR)],
+      components: []
+    });
+  }
+  return true;
 }
 
 function makePlayConfirmation(result) {
@@ -612,7 +710,7 @@ function helpEmbed() {
     .addFields(
       {
         name: 'Music',
-        value: '`-play <song, Spotify link, or YouTube link>` — Search Spotify first, then play the matching audio in Discord. If Spotify has no match, YouTube is used as a fallback.\n`-spotifyplaylist <Spotify playlist link>` / `-spl <link>` — Add the playlist tracks to this server’s queue.\n`/play <query>` — Same command, with Spotify suggestions as you type; `/spotifyplaylist <link>` queues a Spotify playlist. Playback announcements identify when YouTube audio is used.',
+        value: '`-play <song, Spotify link, or YouTube link>` — Search Spotify first, then play the matching audio in Discord. If Spotify has no match, YouTube is used as a fallback.\n`-spotifyplaylist <Spotify playlist link>` / `-spl <link>` — Choose **Shuffle playlist** or **Play in order** before adding tracks to this server’s queue.\n`/play <query>` — Same command, with Spotify suggestions as you type; `/spotifyplaylist <link>` also shows the two playlist-order buttons. Playback announcements identify when YouTube audio is used.',
         inline: false
       },
       {
@@ -648,7 +746,7 @@ function getBotContext(guildId) {
   const state = queue.get(guildId);
   const commands = [
     'Text commands: -play <song name, Spotify track/album/playlist link, or YouTube URL>; -spotifyplaylist/-spl <Spotify playlist URL>; -join; -pause; -resume; -skip; -queue; -remove <queue number or song title>; -clear; -stop; -leave; -help; -ping; -invite; -server.',
-    '-play searches Spotify first, then finds matching YouTube audio for Discord voice; if Spotify returns no song match, it falls back to YouTube search. -spotifyplaylist (alias -spl) queues tracks from a Spotify playlist link (up to 500 tracks); /spotifyplaylist does the same. Playback announcements identify YouTube audio. Spotify and YouTube track/playlist links are supported. -remove removes a matching queued song; use a queue number if a title is ambiguous. Removing the playing song advances playback. -queue shows queued tracks. -clear immediately removes every queued track and stops the current one while staying connected to voice. -stop clears the queue, stops playback, and disconnects; -leave disconnects from voice. -skip removes the current song and starts the next queued song. Finished songs are removed automatically. -pause and -resume control the current track. -join connects to the caller’s voice channel.',
+    '-play searches Spotify first, then finds matching YouTube audio for Discord voice; if Spotify returns no song match, it falls back to YouTube search. -spotifyplaylist (alias -spl) and /spotifyplaylist show Shuffle playlist and Play in order buttons before adding up to 500 tracks. Playback announcements identify YouTube audio. Spotify and YouTube track/playlist links are supported. -remove removes a matching queued song; use a queue number if a title is ambiguous. Removing the playing song advances playback. -queue shows queued tracks. -clear immediately removes every queued track and stops the current one while staying connected to voice. -stop clears the queue, stops playback, and disconnects; -leave disconnects from voice. -skip removes the current song and starts the next queued song. Finished songs are removed automatically. -pause and -resume control the current track. -join connects to the caller’s voice channel.',
     '-ping reports message and gateway latency. -invite shares the Musictrix bot invite link. -server shares the bot owner’s server invite. -help displays the command guide.',
     'Slash commands: /play <query>, /spotifyplaylist <playlist>, /join, /pause, /resume, /skip, /queue, /stop, /leave, /help. Slash commands do not include moderation or -remove.',
     'Moderation commands (and equivalent aliases): -kick/-ki <member> [reason], -ban/-ba <member> [reason], -unban/-ub <user ID> [reason], -timeout/-to <member> <duration> [reason], -untimeout/-uto <member> [reason], -purge/-pu <1-100>.',
@@ -823,10 +921,10 @@ client.on(Events.MessageCreate, async (message) => {
     }
   } else if (command === 'spotifyplaylist' || command === 'spl') {
     try {
-      const result = await handleSpotifyPlaylist(args.join(' '), message.guild, message.member, message.channel);
+      const { token, resolved } = await handleSpotifyPlaylist(args.join(' '), message.guild, message.member, message.channel);
       await message.reply({
-        embeds: [makePlayConfirmation(result)],
-        components: [volumeControls(), loopControls(getGuildState(guildId).loopCurrent)]
+        embeds: [makePlaylistChoiceEmbed(resolved)],
+        components: [playlistChoiceControls(token)]
       });
     } catch (error) {
       await replyError(message.channel, error, 'Spotify playlist command failed');
@@ -951,6 +1049,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 
   if (interaction.isButton()) {
+    if (interaction.customId.startsWith('spotify-playlist:')) {
+      await handleSpotifyPlaylistChoice(interaction);
+      return;
+    }
     if (interaction.customId === 'music-loop-toggle') {
       const state = queue.get(guildId);
       if (!state?.playing || !state.songs.length) {
@@ -1036,15 +1138,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
   } else if (commandName === 'spotifyplaylist') {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
-      const result = await handleSpotifyPlaylist(
+      const { token, resolved } = await handleSpotifyPlaylist(
         interaction.options.getString('playlist'),
         interaction.guild,
         interaction.member,
         interaction.channel
       );
       await interaction.editReply({
-        embeds: [makePlayConfirmation(result)],
-        components: [volumeControls(), loopControls(getGuildState(guildId).loopCurrent)]
+        embeds: [makePlaylistChoiceEmbed(resolved)],
+        components: [playlistChoiceControls(token)]
       });
     } catch (error) {
       console.error('Spotify playlist command failed:', error.message);
